@@ -589,6 +589,23 @@ fn service_status() -> Result<()> {
     windows_service::status()
 }
 
+// --- Android: no service manager; run the binary directly (root) ---
+
+#[cfg(target_os = "android")]
+fn install_service(_config: Option<&str>, _args: &Args) -> Result<()> {
+    anyhow::bail!("meow install is not supported on Android; run the binary directly")
+}
+
+#[cfg(target_os = "android")]
+fn uninstall_service() -> Result<()> {
+    anyhow::bail!("meow uninstall is not supported on Android; run the binary directly")
+}
+
+#[cfg(target_os = "android")]
+fn service_status() -> Result<()> {
+    anyhow::bail!("meow status is not supported on Android; run the binary directly")
+}
+
 #[cfg(target_os = "linux")]
 fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
