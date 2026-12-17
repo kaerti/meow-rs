@@ -617,6 +617,22 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/group", get(get_groups))
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
+        .route("/group/{name}/decisions", get(get_smart_decisions))
+        .route("/group/weights", get(get_group_weights))
+        .route("/group/{name}/weights", get(get_one_group_weights))
+        .route("/overview", get(get_overview))
+        .route("/connections/summary", get(get_connections_summary))
+        .route("/connections/sources", get(get_connections_sources))
+        .route(
+            "/connections/smart/{id}",
+            delete(close_smart_connection),
+        )
+        .route("/cache/smart/flush", post(flush_smart_cache))
+        .route(
+            "/cache/smart/flush/{config}",
+            post(flush_smart_cache_config),
+        )
+        .route("/upgrade/lgbm", post(upgrade_lgbm))
         .route(
             "/rules",
             get(get_rules).post(replace_rules).put(update_rule_at_index),
@@ -670,6 +686,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .put(crate::storage::set_storage)
                 .delete(crate::storage::delete_storage),
         )
+        .route("/ebpf", get(crate::ebpf_routes::get_ebpf))
+        .route("/ebpf/summary", get(crate::ebpf_routes::get_ebpf_summary))
         .route("/dns/results", get(get_dns_results))
         .route("/dns/query", get(dns_query_get).post(dns_query))
         .route("/cache/dns/flush", post(flush_dns_cache))
@@ -822,6 +840,24 @@ struct ProxyInfo {
     /// Group-only: the group's `icon:` key, `""` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+    /// Smart-group fields (meow-plus), present only on `type: smart`.
+    #[serde(
+        rename = "policy-priority",
+        skip_serializing_if = "Option::is_none"
+    )]
+    policy_priority: Option<String>,
+    #[serde(rename = "useLightGBM", skip_serializing_if = "Option::is_none")]
+    use_lightgbm: Option<bool>,
+    #[serde(rename = "collectData", skip_serializing_if = "Option::is_none")]
+    collect_data: Option<bool>,
+    #[serde(rename = "sampleRate", skip_serializing_if = "Option::is_none")]
+    sample_rate: Option<f64>,
+    #[serde(rename = "preferASN", skip_serializing_if = "Option::is_none")]
+    prefer_asn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tolerance: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sticky: Option<bool>,
 }
 
 impl ProxyInfo {
@@ -842,6 +878,7 @@ impl ProxyInfo {
             current = ?current,
             "building ProxyInfo",
         );
+        let smart = smart_group_of(proxy).map(|g| g.smart_options());
         let delay = Some(proxy.last_delay()).filter(|&d| d > 0);
         Self {
             name: proxy.name().to_string(),
@@ -860,6 +897,13 @@ impl ProxyInfo {
             provider_name: provider.to_string(),
             hidden: display.as_ref().map(|d| d.hidden),
             icon: display.map(|d| d.icon.into_string()),
+            policy_priority: smart.map(|o| o.policy_priority.clone()),
+            use_lightgbm: smart.map(|o| o.use_lightgbm),
+            collect_data: smart.map(|o| o.collect_data),
+            sample_rate: smart.map(|o| o.sample_rate),
+            prefer_asn: smart.map(|o| o.prefer_asn),
+            tolerance: smart.map(|o| o.tolerance),
+            sticky: smart.map(|o| o.sticky),
         }
     }
 }
@@ -3451,3 +3495,274 @@ use delay::*;
 use observability::*;
 use providers::*;
 use subscriptions::*;
+
+// ---------------------------------------------------------------------
+// meow-plus smart-group + overview endpoints (design/03-smart-spec.md D)
+// ---------------------------------------------------------------------
+
+fn smart_group_of(
+    proxy: &Arc<dyn meow_common::Proxy>,
+) -> Option<&meow_proxy::SmartGroup> {
+    proxy
+        .as_any()
+        .and_then(|any| any.downcast_ref::<meow_proxy::SmartGroup>())
+}
+
+fn find_smart_group(
+    state: &AppState,
+    name: &str,
+) -> Option<Arc<dyn meow_common::Proxy>> {
+    let route = state.tunnel.route_snapshot();
+    route.proxies.get(name).cloned()
+}
+
+async fn get_smart_decisions(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    match find_smart_group(&state, &name) {
+        None => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
+        Some(proxy) => match smart_group_of(&proxy) {
+            Some(group) => Json(serde_json::json!({
+                "decisions": group.smart_state().decisions(),
+            }))
+            .into_response(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "decisions": [],
+                    "error": "Not a Smart group",
+                })),
+            )
+                .into_response(),
+        },
+    }
+}
+
+fn weights_json(group: &meow_proxy::SmartGroup) -> serde_json::Value {
+    serde_json::Value::Array(
+        group
+            .smart_state()
+            .node_ranking()
+            .into_iter()
+            .map(|(name, rank, weight)| {
+                serde_json::json!({ "Name": name, "Rank": rank, "Weight": weight })
+            })
+            .collect(),
+    )
+}
+
+async fn get_group_weights(State(state): State<Arc<AppState>>) -> Response {
+    let route = state.tunnel.route_snapshot();
+    let mut weights = serde_json::Map::new();
+    for (name, proxy) in route.proxies.iter() {
+        if let Some(group) = smart_group_of(proxy) {
+            weights.insert(name.to_string(), weights_json(group));
+        }
+    }
+    if weights.is_empty() {
+        Json(serde_json::json!({
+            "weights": {},
+            "message": "no smart group weights available",
+        }))
+        .into_response()
+    } else {
+        Json(serde_json::json!({ "weights": weights })).into_response()
+    }
+}
+
+async fn get_one_group_weights(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    match find_smart_group(&state, &name) {
+        None => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
+        Some(proxy) => match smart_group_of(&proxy) {
+            Some(group) => {
+                Json(serde_json::json!({ "weights": weights_json(group) })).into_response()
+            }
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "weights": [],
+                    "error": "Not a Smart group",
+                })),
+            )
+                .into_response(),
+        },
+    }
+}
+
+async fn flush_smart_cache() -> StatusCode {
+    meow_proxy::flush_smart_cache();
+    StatusCode::NO_CONTENT
+}
+
+async fn flush_smart_cache_config(Path(config): Path<String>) -> Response {
+    if config.is_empty() {
+        return msg_err(StatusCode::BAD_REQUEST, "config name required");
+    }
+    // The store is not partitioned by config name in this port; the
+    // per-config flush clears the whole smart cache (documented
+    // deviation in design/05-smart-implementation.md).
+    meow_proxy::flush_smart_cache();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn upgrade_lgbm() -> Response {
+    match meow_proxy::upgrade_lgbm_model().await {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "message": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn close_smart_connection(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    // Reference marks SmartBlock="blocked" then closes; here the
+    // close itself is what matters — the wrapper records the outcome
+    // through the normal path. Always 204.
+    if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
+        state.tunnel.statistics().close_connection(uuid);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn get_connections_summary(State(state): State<Arc<AppState>>) -> Response {
+    let stats = state.tunnel.statistics();
+    let (upload_total, download_total) = stats.snapshot();
+    Json(serde_json::json!({
+        "downloadTotal": download_total,
+        "uploadTotal": upload_total,
+        "connectionCount": stats.active_connection_count(),
+        "memory": read_rss_bytes_sync(),
+    }))
+    .into_response()
+}
+
+fn read_rss_bytes_sync() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        return kb * 1024;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+async fn get_connections_sources(State(state): State<Arc<AppState>>) -> Response {
+    let sources: Vec<serde_json::Value> = state
+        .tunnel
+        .statistics()
+        .source_traffic()
+        .into_iter()
+        .map(|(ip, upload, download)| {
+            serde_json::json!({
+                "source": ip.to_string(),
+                "upload": upload,
+                "download": download,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "sources": sources })).into_response()
+}
+
+async fn get_overview(State(state): State<Arc<AppState>>) -> Response {
+    let route = state.tunnel.route_snapshot();
+    // Exit chain (spec D §1): mode picks the entry, groups expand via
+    // their current member, Smart/LoadBalance stop the walk.
+    let entry = match state.tunnel.mode() {
+        TunnelMode::Direct => "DIRECT".to_string(),
+        TunnelMode::Global => "GLOBAL".to_string(),
+        TunnelMode::Rule => route
+            .rules
+            .iter()
+            .rev()
+            .find(|rule| rule.rule_type() == meow_common::RuleType::Match)
+            .map(|rule| rule.adapter().to_string())
+            .unwrap_or_else(|| "GLOBAL".to_string()),
+    };
+    let mut chain: Vec<String> = Vec::new();
+    let mut smart = false;
+    let mut current = entry;
+    for _ in 0..32 {
+        if chain.contains(&current) {
+            break;
+        }
+        chain.push(current.clone());
+        let Some(proxy) = route.proxies.get(current.as_str()) else {
+            break;
+        };
+        match proxy.adapter_type() {
+            meow_common::AdapterType::Smart => {
+                smart = true;
+                break;
+            }
+            meow_common::AdapterType::LoadBalance => break,
+            _ => match proxy.current() {
+                Some(next) if next != current => current = next,
+                _ => break,
+            },
+        }
+    }
+    let mut providers = serde_json::Map::new();
+    for entry in state.proxy_providers.iter() {
+        let provider = entry.value();
+        let info = provider.subscription_userinfo();
+        providers.insert(
+            entry.key().clone(),
+            serde_json::json!({
+                "name": provider.name,
+                "vehicleType": provider.vehicle_type,
+                "count": provider.slot.read().len(),
+                "updatedAt": rfc3339_from_unix(provider.updated_at_secs()),
+                "subscriptionInfo": {
+                    "Upload": info.map_or(0, |i| i.upload),
+                    "Download": info.map_or(0, |i| i.download),
+                    "Total": info.map_or(0, |i| i.total),
+                    "Expire": info.map_or(0, |i| i.expire),
+                },
+            }),
+        );
+    }
+    Json(serde_json::json!({
+        "exit": { "chain": chain, "smart": smart },
+        "providers": providers,
+    }))
+    .into_response()
+}
+
+fn rfc3339_from_unix(secs: u64) -> String {
+    if secs == 0 {
+        return "0001-01-01T00:00:00Z".to_string();
+    }
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}

@@ -973,6 +973,7 @@ fn listener_feature_gate(spec: &meow_config::ListenerSpec) -> Option<&'static st
         S::Tun(_) => (!cfg!(feature = "listener-tun")).then_some("listener-tun"),
         S::Anytls(_) => (!cfg!(feature = "listener-anytls")).then_some("listener-anytls"),
         S::Vless(_) => (!cfg!(feature = "listener-vless")).then_some("listener-vless"),
+        S::Ebpf(_) => (!cfg!(feature = "listener-ebpf")).then_some("listener-ebpf"),
     }
 }
 
@@ -1517,6 +1518,45 @@ async fn run(
             }
             continue;
         }
+        // A `type: ebpf` listener likewise owns no configured socket —
+        // its internal token listeners bind inside `prepare`, which
+        // also loads and attaches the BPF data plane eagerly. Like
+        // TUN, a prepare failure is fatal: a half-attached intercept
+        // would blackhole the traffic it already claimed, so startup
+        // must not continue behind a "running" banner.
+        if let ListenerSpec::Ebpf(cfg) = &nl.spec {
+            #[cfg(feature = "listener-ebpf")]
+            {
+                match meow_listener::ebpf::EbpfListener::prepare(
+                    tunnel.clone(),
+                    nl.name.clone(),
+                    cfg.clone(),
+                ) {
+                    Ok(prepared) => {
+                        tokio::spawn(prepared.run());
+                    }
+                    Err(e) => {
+                        listener_failed(&nl.name, &format!("eBPF failed to start: {e:#}"));
+                        return Err(anyhow::anyhow!(
+                            "listener '{}': eBPF failed to start: {e:#}",
+                            nl.name
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(feature = "listener-ebpf"))]
+            {
+                // `listener_feature_gate` turns this into a hard error
+                // before spawn on every admission path; warn-and-skip
+                // here only keeps a gate bypass from crashing startup.
+                let _ = cfg;
+                tracing::warn!(
+                    "listener '{}': type ebpf requires feature 'listener-ebpf'",
+                    nl.name
+                );
+            }
+            continue;
+        }
         let addr = bind_socket_addr(&nl.listen, nl.port)
             .map_err(|e| anyhow::anyhow!("listener '{}': {e}", nl.name))?;
         // Suppress unused-variable warning: addr is consumed only inside
@@ -1939,6 +1979,8 @@ async fn run(
             // Spawned above the bind (a TUN owns no socket) — this arm
             // is unreachable, kept only for exhaustiveness.
             ListenerSpec::Tun(_) => {}
+            // Same: eBPF prepares/attaches above the bind.
+            ListenerSpec::Ebpf(_) => {}
         }
     }
 

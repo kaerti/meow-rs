@@ -18,6 +18,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../scripts/fetch-wintun.sh");
     println!("cargo:rerun-if-env-changed=MEOW_WINTUN_DLL");
 
+    prepare_ebpf_objects();
+
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
     }
@@ -155,4 +157,55 @@ fn wintun_arch() -> Result<&'static str, String> {
         "arm" => Ok("arm"),
         other => Err(format!("unsupported Windows arch for Wintun: {other}")),
     }
+}
+
+/// Compile the eBPF C programs in `ebpf-bpf/` with clang and stage the
+/// objects in OUT_DIR for `include_bytes!`. Only for Linux/Android
+/// targets with the `listener-ebpf` feature; other builds get empty
+/// placeholders so the include path always resolves. If clang is
+/// unavailable, fall back to the checked-in `ebpf-bpf/prebuilt/*.o`.
+fn prepare_ebpf_objects() {
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("ebpf");
+    let _ = fs::create_dir_all(&out);
+    let names = ["shared", "cgroup", "fakeip_icmp"];
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let enabled = env::var("CARGO_FEATURE_LISTENER_EBPF").is_ok()
+        && (target_os == "linux" || target_os == "android");
+    let src_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("ebpf-bpf");
+    for name in names {
+        println!("cargo:rerun-if-changed=ebpf-bpf/{name}.bpf.c");
+        let dest = out.join(format!("{name}.o"));
+        if !enabled {
+            let _ = fs::write(&dest, []);
+            continue;
+        }
+        let src = src_dir.join(format!("{name}.bpf.c"));
+        let clang = env::var("MEOW_BPF_CLANG").unwrap_or_else(|_| "clang".into());
+        let status = Command::new(&clang)
+            .args(["-O2", "-g0", "-target", "bpfel", "-mcpu=v1", "-Wall", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&dest)
+            .status();
+        match status {
+            Ok(st) if st.success() => {}
+            other => {
+                let prebuilt = src_dir.join("prebuilt").join(format!("{name}.o"));
+                if prebuilt.is_file() {
+                    println!(
+                        "cargo:warning=clang failed for {name}.bpf.c ({other:?}); using prebuilt object"
+                    );
+                    fs::copy(&prebuilt, &dest).expect("copy prebuilt bpf object");
+                } else {
+                    panic!(
+                        "failed to compile {name}.bpf.c with {clang} ({other:?}) and no prebuilt object at {}",
+                        prebuilt.display()
+                    );
+                }
+            }
+        }
+    }
+    println!("cargo:rerun-if-changed=ebpf-bpf/abi.h");
+    println!("cargo:rerun-if-env-changed=MEOW_BPF_CLANG");
 }

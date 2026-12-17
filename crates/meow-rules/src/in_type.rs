@@ -10,12 +10,13 @@
 //!   INNER  → ConnType::Inner
 //!   ANYTLS → ConnType::Anytls
 //!   VLESS  → ConnType::Vless
+//!   EBPF   → ConnType::Ebpf (meow-plus eBPF inbound)
 //!
 //! Unknown value → hard parse error (Class A per ADR-0002).
 
 use meow_common::{ConnType, Metadata, Rule, RuleMatchHelper, RuleType};
 
-use crate::adapter::{intern_adapter, Adapter};
+use crate::adapter::{Adapter, intern_adapter};
 use smol_str::SmolStr;
 
 pub struct InTypeRule {
@@ -29,6 +30,7 @@ pub struct InTypeRule {
     match_inner: bool,
     match_anytls: bool,
     match_vless: bool,
+    match_ebpf: bool,
 }
 
 impl InTypeRule {
@@ -46,6 +48,7 @@ impl InTypeRule {
             match_inner: false,
             match_anytls: false,
             match_vless: false,
+            match_ebpf: false,
         };
         match type_str.to_uppercase().as_str() {
             "HTTP" => {
@@ -58,11 +61,12 @@ impl InTypeRule {
             "INNER" => r.match_inner = true,
             "ANYTLS" => r.match_anytls = true,
             "VLESS" => r.match_vless = true,
+            "EBPF" => r.match_ebpf = true,
             other => {
                 return Err(format!(
-                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, INNER, ANYTLS, or VLESS \
+                    "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, INNER, ANYTLS, VLESS, or EBPF \
                      (Class A per ADR-0002, upstream: rules/common/inbound.go)"
-            ))
+                ));
             }
         }
         Ok(r)
@@ -83,6 +87,7 @@ impl Rule for InTypeRule {
             ConnType::Inner => self.match_inner,
             ConnType::Anytls => self.match_anytls,
             ConnType::Vless => self.match_vless,
+            ConnType::Ebpf => self.match_ebpf,
             _ => false,
         }
     }

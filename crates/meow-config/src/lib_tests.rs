@@ -7947,3 +7947,435 @@ rules:
         assert!(cfg.proxies.contains_key("p1"));
     }
 }
+
+/// `type: ebpf` config modeling (design/02-ebpf-spec.md §1): role
+/// resolution, legacy folding, and the §1.4 validation contract.
+/// Linux/Android only — on other targets the builder hard-errors by
+/// design, which the `cfg(not(...))` test at the bottom pins.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod ebpf_listener_config_tests {
+    use super::*;
+    use meow_common::ebpf_config::{
+        EbpfDnsMode, EbpfMode, FakeipIcmp, LocalDataPlane, SharedDataPlane,
+    };
+
+    fn ebpf_cfg(yaml: &str) -> meow_common::EbpfListenerConfig {
+        let raw = parse_raw_yaml(yaml).unwrap();
+        let listeners = resolve_named_listeners(&raw).unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].spec.type_name(), "ebpf");
+        // No configured socket: inert port/listen like named TUN.
+        assert_eq!(listeners[0].port, 0);
+        assert_eq!(listeners[0].listen, "");
+        match &listeners[0].spec {
+            ListenerSpec::Ebpf(cfg) => cfg.clone(),
+            other => panic!("expected ebpf spec, got {other:?}"),
+        }
+    }
+
+    fn ebpf_err(yaml: &str) -> String {
+        let raw = parse_raw_yaml(yaml).unwrap();
+        resolve_named_listeners(&raw)
+            .err()
+            .expect("config must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn ebpf_defaults_are_local_cgroup() {
+        let cfg = ebpf_cfg("listeners:\n  - name: e\n    type: ebpf\n");
+        assert_eq!(cfg.mode, EbpfMode::Local);
+        assert!(cfg.network_tcp && cfg.network_udp);
+        assert_eq!(cfg.udp_timeout, 300);
+        assert_eq!(cfg.tc_priority, None);
+        assert!(cfg.bypass_rule_set.is_empty());
+        assert!(cfg.bypass_tun_direct);
+        assert_eq!(cfg.fakeip_icmp, FakeipIcmp::Off);
+        assert_eq!(cfg.local.data_plane, LocalDataPlane::Cgroup);
+        assert_eq!(cfg.local.cgroup_path, None);
+        assert_eq!(cfg.local.dns_mode, EbpfDnsMode::Hijack);
+        assert!(cfg.local.ipv6);
+        assert!(cfg.local.bypass_private_address);
+        assert_eq!(cfg.local.state_capacity, 65_536);
+        // Disabled role: default block, mode is the source of truth.
+        assert!(cfg.shared.interface.is_empty());
+        assert!(!cfg.tcp_splice_ignored);
+        assert!(!cfg.legacy_advanced_ignored);
+    }
+
+    #[test]
+    fn ebpf_hybrid_full_fields() {
+        let cfg = ebpf_cfg(
+            r#"
+listeners:
+  - name: e
+    type: ebpf
+    mode: hybrid
+    network: [tcp]
+    udp-timeout: 120
+    tc-priority: 100
+    bypass-rule-set: [cn-ip]
+    bypass-tun-direct: false
+    fakeip-icmp: reply
+    local:
+      data-plane: cgroup
+      cgroup-path: /sys/fs/cgroup
+      dns-mode: respect_bypass
+      ipv6: false
+      bypass-private-address: false
+      bypass-rule-set: [local-set]
+      bypass-exclude: ["::ffff:100.64.0.0/106", "10.0.0.1/8"]
+      include-uid: [1000, 1001]
+      exclude-uid: [0]
+      include-uid-range: ["2000:2009"]
+      exclude-uid-range: ["3000:3000"]
+      bypass-port: [22, 53]
+      bypass-port-range: ["8000:8010"]
+      state-capacity: 1024
+    shared:
+      data-plane: packet_rewrite
+      dns-mode: "off"
+      interface: [br-lan, wlan0, br-lan]
+      allow-default-upstream: true
+      ipv6: true
+      bypass-private-address: true
+      bypass-rule-set: [shared-set]
+      bypass-exclude: ["fd00::/8"]
+      include-source-cidr: ["192.168.1.0/24"]
+      exclude-source-cidr: ["192.168.1.128/25"]
+      include-mac-address: ["AA:BB:CC:DD:EE:FF"]
+      exclude-mac-address: ["00-11-22-33-44-55"]
+      bypass-port: [123]
+      bypass-port-range: ["9000:9001"]
+      state-capacity: 2048
+"#,
+        );
+        assert_eq!(cfg.mode, EbpfMode::Hybrid);
+        assert!(cfg.network_tcp && !cfg.network_udp);
+        assert_eq!(cfg.udp_timeout, 120);
+        assert_eq!(cfg.tc_priority, Some(100));
+        assert_eq!(cfg.bypass_rule_set, ["cn-ip"]);
+        assert!(!cfg.bypass_tun_direct);
+        assert_eq!(cfg.fakeip_icmp, FakeipIcmp::Reply);
+
+        let local = &cfg.local;
+        assert_eq!(local.cgroup_path.as_deref(), Some("/sys/fs/cgroup"));
+        assert_eq!(local.dns_mode, EbpfDnsMode::RespectPolicy);
+        assert!(!local.ipv6);
+        assert!(!local.bypass_private_address);
+        assert_eq!(local.bypass_rule_set, ["local-set"]);
+        // IPv4-mapped /106 folds to IPv4 /10; host bits truncated.
+        assert_eq!(local.bypass_exclude, ["100.64.0.0/10", "10.0.0.0/8"]);
+        assert_eq!(local.include_uid, [1000, 1001]);
+        assert_eq!(local.exclude_uid, [0]);
+        assert_eq!(local.include_uid_range, [(2000, 2009)]);
+        assert_eq!(local.exclude_uid_range, [(3000, 3000)]);
+        assert_eq!(local.bypass_port, [22, 53]);
+        assert_eq!(local.bypass_port_range, [(8000, 8010)]);
+        assert_eq!(local.state_capacity, 1024);
+
+        let shared = &cfg.shared;
+        assert_eq!(shared.data_plane, SharedDataPlane::PacketRewrite);
+        assert_eq!(shared.dns_mode, EbpfDnsMode::Off);
+        // Duplicates deduped, order preserved.
+        assert_eq!(shared.interface, ["br-lan", "wlan0"]);
+        assert!(shared.allow_default_upstream);
+        assert_eq!(shared.bypass_exclude, ["fd00::/8"]);
+        assert_eq!(shared.include_source_cidr, ["192.168.1.0/24"]);
+        assert_eq!(shared.exclude_source_cidr, ["192.168.1.128/25"]);
+        assert_eq!(
+            shared.include_mac_address,
+            [[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]]
+        );
+        assert_eq!(
+            shared.exclude_mac_address,
+            [[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]]
+        );
+        assert_eq!(shared.bypass_port, [123]);
+        assert_eq!(shared.bypass_port_range, [(9000, 9001)]);
+        assert_eq!(shared.state_capacity, 2048);
+    }
+
+    #[test]
+    fn ebpf_mode_and_enable_are_mutually_exclusive() {
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: hybrid\n    local:\n      enable: true\n",
+        );
+        assert!(
+            err.contains("mode cannot be combined with local.enable or shared.enable"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ebpf_enable_spelling_resolves_roles() {
+        // Both selectors on -> hybrid; unset selector -> role off.
+        let cfg = ebpf_cfg(
+            "listeners:\n  - name: e\n    type: ebpf\n    local:\n      enable: true\n    shared:\n      enabled: true\n      interface: [br-lan]\n",
+        );
+        assert_eq!(cfg.mode, EbpfMode::Hybrid);
+        let cfg = ebpf_cfg(
+            "listeners:\n  - name: e\n    type: ebpf\n    shared:\n      enable: true\n      interface: [br-lan]\n",
+        );
+        assert_eq!(cfg.mode, EbpfMode::Shared);
+
+        // Set but both false, and enable/enabled disagreement.
+        let err =
+            ebpf_err("listeners:\n  - name: e\n    type: ebpf\n    local:\n      enable: false\n");
+        assert!(
+            err.contains("local.enable or shared.enable must be true"),
+            "{err}"
+        );
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    local:\n      enable: true\n      enabled: false\n",
+        );
+        assert!(err.contains("`enable` and `enabled` disagree"), "{err}");
+    }
+
+    #[test]
+    fn ebpf_shared_requires_interface() {
+        for yaml in [
+            // Shared enabled, block present but no interface.
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      dns-mode: hijack\n",
+            // Hybrid with no shared block at all.
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: hybrid\n",
+            // Empty list and `lo` are equally invalid.
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      interface: []\n",
+        ] {
+            let err = ebpf_err(yaml);
+            assert!(err.contains("shared.interface"), "{err}");
+        }
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      interface: [lo]\n",
+        );
+        assert!(err.contains("`lo` cannot be"), "{err}");
+    }
+
+    #[test]
+    fn ebpf_unknown_enum_values_error() {
+        for (yaml, needle) in [
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    mode: both\n",
+                "unknown mode 'both'",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      dns-mode: sometimes\n",
+                "unknown dns-mode 'sometimes'",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      data-plane: xdp\n",
+                "unknown data-plane 'xdp'",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      interface: [br-lan]\n      data-plane: tc\n",
+                "unknown data-plane 'tc'",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    fakeip-icmp: echo\n",
+                "unknown value 'echo'",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    network: [icmp]\n",
+                "unknown network 'icmp'",
+            ),
+        ] {
+            let err = ebpf_err(yaml);
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        }
+    }
+
+    #[test]
+    fn ebpf_disabled_role_fields_error() {
+        // Shared settings under local mode.
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: local\n    shared:\n      interface: [br-lan]\n",
+        );
+        assert!(err.contains("requires shared or hybrid mode"), "{err}");
+        // Local settings under shared mode.
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    local:\n      include-uid: [1000]\n    shared:\n      interface: [br-lan]\n",
+        );
+        assert!(err.contains("requires local or hybrid mode"), "{err}");
+        // Default mode is local, so a stray shared dns-mode errors too.
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    shared:\n      dns-mode: \"off\"\n",
+        );
+        assert!(err.contains("requires shared or hybrid mode"), "{err}");
+    }
+
+    #[test]
+    fn ebpf_legacy_fields_fold_into_new_schema() {
+        let cfg = ebpf_cfg(
+            r#"
+listeners:
+  - name: e
+    type: ebpf
+    mode: hybrid
+    dns-mode: respect_policy
+    bypass-private-address: false
+    tcp-splice: true
+    local:
+      ipv6-mode: "off"
+    shared:
+      interface: [br-lan]
+      ipv6-mode: always
+      advanced:
+        tc-priority: 42
+        data-plane: packet_rewrite
+        routing-mark: 7
+        routing-table: 100
+"#,
+        );
+        // Top-level legacy dns-mode/bypass-private apply to both roles.
+        assert_eq!(cfg.local.dns_mode, EbpfDnsMode::RespectPolicy);
+        assert_eq!(cfg.shared.dns_mode, EbpfDnsMode::RespectPolicy);
+        assert!(!cfg.local.bypass_private_address);
+        assert!(!cfg.shared.bypass_private_address);
+        assert!(cfg.tcp_splice_ignored);
+        // ipv6-mode folds into ipv6 per role.
+        assert!(!cfg.local.ipv6);
+        assert!(cfg.shared.ipv6);
+        // advanced.tc-priority folds to the top level; dead advanced
+        // keys are flagged, not silently dropped.
+        assert_eq!(cfg.tc_priority, Some(42));
+        assert!(cfg.legacy_advanced_ignored);
+
+        // New keys win over legacy ones.
+        let cfg = ebpf_cfg(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: hybrid\n    tc-priority: 9\n    dns-mode: \"off\"\n    local:\n      dns-mode: hijack\n      ipv6: true\n      ipv6-mode: \"off\"\n    shared:\n      interface: [br-lan]\n      advanced:\n        tc-priority: 42\n",
+        );
+        assert_eq!(cfg.tc_priority, Some(9));
+        assert_eq!(cfg.local.dns_mode, EbpfDnsMode::Hijack);
+        assert_eq!(cfg.shared.dns_mode, EbpfDnsMode::Off);
+        assert!(cfg.local.ipv6);
+    }
+
+    #[test]
+    fn ebpf_unimplemented_data_planes_hard_error() {
+        let err =
+            ebpf_err("listeners:\n  - name: e\n    type: ebpf\n    local:\n      data-plane: tc\n");
+        assert!(err.contains("`tc` is not implemented yet"), "{err}");
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      interface: [br-lan]\n      data-plane: socket_assign\n",
+        );
+        assert!(
+            err.contains("`socket_assign` is not implemented yet"),
+            "{err}"
+        );
+        // The legacy advanced spelling hits the same gate.
+        let err = ebpf_err(
+            "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      interface: [br-lan]\n      advanced:\n        data-plane: socket_assign\n",
+        );
+        assert!(
+            err.contains("`socket_assign` is not implemented yet"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ebpf_malformed_ranges_mac_and_cidr_error() {
+        for (yaml, needle) in [
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      include-uid-range: [\"2000-2009\"]\n",
+                "invalid UID range",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      bypass-port-range: [\"9000:8000\"]\n",
+                "invalid port range",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      bypass-port: [70000]\n",
+                "port 70000 is out of range",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      include-uid: [-1]\n",
+                "UID -1 is out of range",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    mode: shared\n    shared:\n      interface: [br-lan]\n      include-mac-address: [\"zz:bb:cc:dd:ee:ff\"]\n",
+                "invalid MAC address",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      bypass-exclude: [\"10.0.0.0/33\"]\n",
+                "invalid CIDR",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      bypass-exclude: [\"10.0.0.1\"]\n",
+                "is not a CIDR",
+            ),
+        ] {
+            let err = ebpf_err(yaml);
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        }
+    }
+
+    #[test]
+    fn ebpf_scalar_validation() {
+        for (yaml, needle) in [
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    udp-timeout: 3\n",
+                "udp-timeout: must be at least 5",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    local:\n      cgroup-path: relative/path\n",
+                "not an absolute path",
+            ),
+            (
+                "listeners:\n  - name: e\n    type: ebpf\n    network: []\n",
+                "must list at least one of tcp, udp",
+            ),
+            (
+                // Pure local-cgroup has no TC attach point for the
+                // fake-IP ICMP synthesis program (spec §1.4).
+                "listeners:\n  - name: e\n    type: ebpf\n    fakeip-icmp: reply\n",
+                "requires a TC attach point",
+            ),
+        ] {
+            let err = ebpf_err(yaml);
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn ebpf_android_fields_error_off_android() {
+        for yaml in [
+            "listeners:\n  - name: e\n    type: ebpf\n    local:\n      include-android-user: [0]\n",
+            "listeners:\n  - name: e\n    type: ebpf\n    local:\n      include-package: [com.example.app]\n",
+            "listeners:\n  - name: e\n    type: ebpf\n    local:\n      exclude-package: [com.example.app]\n",
+        ] {
+            let err = ebpf_err(yaml);
+            assert!(err.contains("Android-only field"), "{err}");
+        }
+    }
+
+    #[test]
+    fn ebpf_bypass_exclude_cap_counts_normalized_entries() {
+        // 4097 distinct IPv4 /32s exceed the per-family LPM cap.
+        let mut yaml = String::from(
+            "listeners:\n  - name: e\n    type: ebpf\n    local:\n      bypass-exclude:\n",
+        );
+        for i in 0..4097u32 {
+            yaml.push_str(&format!(
+                "        - \"10.{}.{}.{}/32\"\n",
+                (i >> 16) & 0xff,
+                (i >> 8) & 0xff,
+                i & 0xff
+            ));
+        }
+        let err = ebpf_err(&yaml);
+        assert!(err.contains("4096-per-address-family"), "{err}");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod ebpf_platform_gate_tests {
+    use super::*;
+
+    #[test]
+    fn ebpf_type_hard_errors_off_linux_android() {
+        let raw = parse_raw_yaml("listeners:\n  - name: e\n    type: ebpf\n").unwrap();
+        let err = resolve_named_listeners(&raw).unwrap_err().to_string();
+        assert!(err.contains("only supported on Linux/Android"), "{err}");
+    }
+}

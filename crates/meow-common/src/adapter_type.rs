@@ -11,6 +11,10 @@ pub enum AdapterType {
     UrlTest,
     LoadBalance,
     Relay,
+    /// `type: smart` group (meow-plus): per-target weighted selection
+    /// with LightGBM/traditional weight production. Display string is
+    /// the panel-facing `"Smart"`.
+    Smart,
     Shadowsocks,
     Socks5,
     Http,
@@ -64,6 +68,7 @@ impl fmt::Display for AdapterType {
             AdapterType::UrlTest => write!(f, "URLTest"),
             AdapterType::LoadBalance => write!(f, "LoadBalance"),
             AdapterType::Relay => write!(f, "Relay"),
+            AdapterType::Smart => write!(f, "Smart"),
             AdapterType::Shadowsocks => write!(f, "Shadowsocks"),
             AdapterType::Socks5 => write!(f, "Socks5"),
             AdapterType::Http => write!(f, "Http"),
@@ -113,6 +118,14 @@ pub enum ConnType {
     /// AnyTLS inbound listener (`type: anytls`): a per-SYN logical flow
     /// demuxed out of an authenticated AnyTLS session.
     Anytls,
+    /// eBPF inbound listener (`type: ebpf`): a flow intercepted in the
+    /// kernel (local cgroup hooks or shared-interface TC) and handed
+    /// to the internal listener with its original destination
+    /// restored. Serializes as `"EBPF"` in `/connections`
+    /// `metadata.type`, matching mihomo's spelling; the aliases keep
+    /// the lowercase/kebab config spellings readable on deserialize.
+    #[serde(rename = "EBPF", alias = "Ebpf", alias = "ebpf")]
+    Ebpf,
 }
 
 impl fmt::Display for ConnType {
@@ -135,6 +148,7 @@ impl fmt::Display for ConnType {
             ConnType::Inner => write!(f, "Inner"),
             ConnType::WireGuard => write!(f, "WireGuard"),
             ConnType::Anytls => write!(f, "AnyTLS"),
+            ConnType::Ebpf => write!(f, "EBPF"),
         }
     }
 }

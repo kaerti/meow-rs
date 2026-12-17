@@ -53,6 +53,10 @@ mod yaml_tree;
 
 pub use dropped_providers::DroppedProviders;
 pub use geodata::{GeoDataConfig, GeodataEgress};
+/// The normalized `type: ebpf` config carried by
+/// [`ListenerSpec::Ebpf`] — defined in meow-common so the listener
+/// crate can name it without depending on the config parser.
+pub use meow_common::EbpfListenerConfig;
 pub use persist::{
     load_raw_config_with_hash, merge_raw_config, persist_raw_config_async, raw_config_exact_eq,
     sha256_bytes, DiskConfigBaseline,
@@ -608,6 +612,16 @@ pub enum ListenerSpec {
     /// `listener-vless` build feature — the same pattern as
     /// `type: anytls` vs. `listener-anytls`.
     Vless(VlessListenerConfig),
+    /// eBPF kernel-intercept inbound (`type: ebpf`, spec
+    /// design/02-ebpf-spec.md §1): local cgroup hooks and/or
+    /// shared-interface TC rewrite flows into an internal listener
+    /// with the original destination restored. Owns no configured
+    /// socket port (`NamedListener.port`/`listen` are inert, like
+    /// `type: tun`). The variant always parses on Linux/Android —
+    /// servability is gated at runtime by the `listener-ebpf` build
+    /// feature; on other platforms the config build itself
+    /// hard-errors, since no data plane can ever run there.
+    Ebpf(meow_common::EbpfListenerConfig),
 }
 
 /// Per-listener config for the `anytls` inbound (`ListenerSpec::Anytls`).
@@ -1169,6 +1183,7 @@ impl ListenerSpec {
             Self::Tun(_) => "tun",
             Self::Anytls(_) => "anytls",
             Self::Vless(_) => "vless",
+            Self::Ebpf(_) => "ebpf",
         }
     }
 }
@@ -6845,10 +6860,998 @@ fn parse_listener_spec(
             raw_l,
             default_bind,
         )?)),
+        "ebpf" => Ok(ListenerSpec::Ebpf(build_ebpf_listener_spec(raw_l)?)),
         other => anyhow::bail!(
-            "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, or tun"
+            "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, ebpf, or tun"
         ),
     }
+}
+
+// ── `type: ebpf` listener spec ──────────────────────────────────────
+//
+// Schema and validation contract: design/02-ebpf-spec.md §1. Raw is
+// loose (every key `Option`, presence preserved); this builder is the
+// single strict entry point shared by startup, `-t` and
+// `PUT /configs`, and it performs no I/O — interface existence,
+// cgroup2-mount membership and the fake-IP-range precondition of
+// `fakeip-icmp: reply` are runtime checks for the listener's
+// `prepare`, because they depend on host state / other config
+// sections this function cannot see.
+//
+// Feature gating deliberately does NOT happen here (the established
+// pattern: variants always parse, `listener_feature_gate` in the app
+// hard-errors when `listener-ebpf` was not compiled in). The one
+// config-layer hard gate is the platform: eBPF interception exists
+// only on Linux/Android, so `type: ebpf` on any other target is a
+// parse-time error rather than a listener that can never start —
+// the same shape as `transparent: true` being Linux-only above.
+
+/// Build a validated [`EbpfListenerConfig`] from a raw `listeners:`
+/// entry (spec §1.4).
+fn build_ebpf_listener_spec(
+    raw_l: &raw::RawListener,
+) -> Result<meow_common::EbpfListenerConfig, anyhow::Error> {
+    use meow_common::ebpf_config::{
+        EbpfListenerConfig, EbpfMode, FakeipIcmp, LocalDataPlane, EBPF_DEFAULT_UDP_TIMEOUT_SECS,
+        EBPF_MIN_UDP_TIMEOUT_SECS,
+    };
+
+    let name = &raw_l.name;
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        anyhow::bail!(
+            "listeners[{name}]: `type: ebpf` is only supported on Linux/Android; \
+             this build targets a platform with no eBPF data plane"
+        );
+    }
+
+    let local_raw = raw_l.local.as_ref();
+    let shared_raw = raw_l.shared.as_ref();
+    // Unknown keys inside the role blocks warn-and-ignore by name
+    // (ADR-0002), whether or not the role ends up enabled.
+    if let Some(local) = local_raw {
+        validation::warn_extra(&format!("listener '{name}' local"), &local.extra);
+    }
+    if let Some(shared) = shared_raw {
+        validation::warn_extra(&format!("listener '{name}' shared"), &shared.extra);
+        if let Some(advanced) = &shared.advanced {
+            validation::warn_extra(
+                &format!("listener '{name}' shared.advanced"),
+                &advanced.extra,
+            );
+        }
+    }
+
+    // ── Role selection (spec §1.4) ──
+    let local_enable = ebpf_enable_selector(
+        name,
+        "local",
+        local_raw.and_then(|l| l.enable),
+        local_raw.and_then(|l| l.enabled),
+    )?;
+    let shared_enable = ebpf_enable_selector(
+        name,
+        "shared",
+        shared_raw.and_then(|s| s.enable),
+        shared_raw.and_then(|s| s.enabled),
+    )?;
+    let mode = if let Some(mode) = raw_l.mode.as_deref() {
+        if local_enable.is_some() || shared_enable.is_some() {
+            anyhow::bail!(
+                "listeners[{name}]: mode cannot be combined with local.enable or shared.enable"
+            );
+        }
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "local" => EbpfMode::Local,
+            "shared" => EbpfMode::Shared,
+            "hybrid" => EbpfMode::Hybrid,
+            other => anyhow::bail!(
+                "listeners[{name}].mode: unknown mode '{other}'; expected local, shared, or hybrid"
+            ),
+        }
+    } else if local_enable.is_some() || shared_enable.is_some() {
+        // Enable spelling: a role whose selector is unset is off.
+        match (
+            local_enable.unwrap_or(false),
+            shared_enable.unwrap_or(false),
+        ) {
+            (true, true) => EbpfMode::Hybrid,
+            (true, false) => EbpfMode::Local,
+            (false, true) => EbpfMode::Shared,
+            (false, false) => {
+                anyhow::bail!("listeners[{name}]: local.enable or shared.enable must be true")
+            }
+        }
+    } else {
+        EbpfMode::Local
+    };
+
+    // A disabled role's settings are not silently dropped: every
+    // modeled field set on it is a hard error naming the mode that
+    // would enable it (spec §1.4). Scalar presence counts; list
+    // fields count when non-empty (an explicitly empty list is the
+    // shape generated configs emit for "unset").
+    if !mode.local_enabled() {
+        if let Some(local) = local_raw {
+            for (key, set) in [
+                ("data-plane", local.data_plane.is_some()),
+                ("cgroup-path", local.cgroup_path.is_some()),
+                ("dns-mode", local.dns_mode.is_some()),
+                ("ipv6", local.ipv6.is_some()),
+                ("ipv6-mode", local.ipv6_mode.is_some()),
+                (
+                    "bypass-private-address",
+                    local.bypass_private_address.is_some(),
+                ),
+                (
+                    "bypass-rule-set",
+                    local
+                        .bypass_rule_set
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "bypass-exclude",
+                    local.bypass_exclude.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "include-uid",
+                    local.include_uid.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "exclude-uid",
+                    local.exclude_uid.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "include-uid-range",
+                    local
+                        .include_uid_range
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "exclude-uid-range",
+                    local
+                        .exclude_uid_range
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "include-android-user",
+                    local
+                        .include_android_user
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "include-package",
+                    local
+                        .include_package
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "exclude-package",
+                    local
+                        .exclude_package
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "bypass-port",
+                    local.bypass_port.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "bypass-port-range",
+                    local
+                        .bypass_port_range
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                ("state-capacity", local.state_capacity.is_some()),
+            ] {
+                if set {
+                    anyhow::bail!(
+                        "listeners[{name}].local.{key}: requires local or hybrid mode \
+                         (this listener is mode: {})",
+                        ebpf_mode_name(mode)
+                    );
+                }
+            }
+        }
+    }
+    if !mode.shared_enabled() {
+        if let Some(shared) = shared_raw {
+            for (key, set) in [
+                ("data-plane", shared.data_plane.is_some()),
+                ("dns-mode", shared.dns_mode.is_some()),
+                (
+                    "interface",
+                    shared.interface.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "allow-default-upstream",
+                    shared.allow_default_upstream.is_some(),
+                ),
+                ("ipv6", shared.ipv6.is_some()),
+                ("ipv6-mode", shared.ipv6_mode.is_some()),
+                (
+                    "bypass-private-address",
+                    shared.bypass_private_address.is_some(),
+                ),
+                (
+                    "bypass-rule-set",
+                    shared
+                        .bypass_rule_set
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "bypass-exclude",
+                    shared
+                        .bypass_exclude
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "include-source-cidr",
+                    shared
+                        .include_source_cidr
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "exclude-source-cidr",
+                    shared
+                        .exclude_source_cidr
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "include-mac-address",
+                    shared
+                        .include_mac_address
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "exclude-mac-address",
+                    shared
+                        .exclude_mac_address
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "bypass-port",
+                    shared.bypass_port.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "bypass-port-range",
+                    shared
+                        .bypass_port_range
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                ("state-capacity", shared.state_capacity.is_some()),
+                ("advanced", shared.advanced.is_some()),
+            ] {
+                if set {
+                    anyhow::bail!(
+                        "listeners[{name}].shared.{key}: requires shared or hybrid mode \
+                         (this listener is mode: {})",
+                        ebpf_mode_name(mode)
+                    );
+                }
+            }
+        }
+    }
+
+    // ── Top-level scalars (spec §1.1) ──
+    let (network_tcp, network_udp) = match &raw_l.network {
+        None => (true, true),
+        Some(list) => {
+            if list.is_empty() {
+                anyhow::bail!("listeners[{name}].network: must list at least one of tcp, udp");
+            }
+            let (mut tcp, mut udp) = (false, false);
+            for entry in list {
+                match entry.trim().to_ascii_lowercase().as_str() {
+                    "tcp" => tcp = true,
+                    "udp" => udp = true,
+                    other => anyhow::bail!(
+                        "listeners[{name}].network: unknown network '{other}'; expected tcp or udp"
+                    ),
+                }
+            }
+            (tcp, udp)
+        }
+    };
+    let udp_timeout = match raw_l.udp_timeout {
+        None => EBPF_DEFAULT_UDP_TIMEOUT_SECS,
+        Some(secs) if secs < EBPF_MIN_UDP_TIMEOUT_SECS => anyhow::bail!(
+            "listeners[{name}].udp-timeout: must be at least {EBPF_MIN_UDP_TIMEOUT_SECS} seconds (got {secs})"
+        ),
+        // Same Instant+Duration overflow class as the tproxy/tun
+        // consumers (issue #648).
+        Some(secs) if secs > meow_common::MAX_DURATION_SECS => anyhow::bail!(
+            "listeners[{name}].udp-timeout: {secs}s exceeds the {}s ceiling",
+            meow_common::MAX_DURATION_SECS
+        ),
+        Some(secs) => secs,
+    };
+    let fakeip_icmp = match raw_l.fakeip_icmp.as_deref() {
+        None => FakeipIcmp::Off,
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "off" => FakeipIcmp::Off,
+            "reply" => FakeipIcmp::Reply,
+            other => anyhow::bail!(
+                "listeners[{name}].fakeip-icmp: unknown value '{other}'; expected off or reply"
+            ),
+        },
+    };
+    let bypass_rule_set = ebpf_rule_set_names(
+        &format!("listeners[{name}].bypass-rule-set"),
+        raw_l.bypass_rule_set.as_deref(),
+    )?;
+
+    // Legacy top-level keys (spec §1.1): `dns-mode` and
+    // `bypass-private-address` apply to every enabled role that does
+    // not set its own; `tcp-splice` is accepted and ignored.
+    let legacy_dns_mode = match &raw_l.dns_mode {
+        None => None,
+        Some(serde_json::Value::String(value)) => Some(ebpf_parse_dns_mode(
+            &format!("listeners[{name}].dns-mode"),
+            value,
+        )?),
+        Some(_) => anyhow::bail!(
+            "listeners[{name}].dns-mode: must be a string (hijack, respect_policy, or off)"
+        ),
+    };
+    let legacy_bypass_private = raw_l.bypass_private_address;
+    let tcp_splice_ignored = raw_l.tcp_splice.is_some();
+    if tcp_splice_ignored {
+        warn!(
+            "listeners[{name}].tcp-splice: legacy key accepted but ignored by the eBPF \
+             inbound; remove it to suppress this warning"
+        );
+    }
+
+    // ── Role blocks ──
+    // A disabled role carries the default block; `mode` is the
+    // source of truth for which blocks are meaningful.
+    let local = if mode.local_enabled() {
+        ebpf_build_local(name, local_raw, legacy_dns_mode, legacy_bypass_private)?
+    } else {
+        meow_common::EbpfLocalConfig::default()
+    };
+    let (shared, legacy_tc_priority, legacy_advanced_ignored) = if mode.shared_enabled() {
+        ebpf_build_shared(name, shared_raw, legacy_dns_mode, legacy_bypass_private)?
+    } else {
+        (meow_common::EbpfSharedConfig::default(), None, false)
+    };
+
+    // `tc-priority`: the top-level key wins over the legacy
+    // `shared.advanced.tc-priority` (spec §1.3).
+    let tc_priority = match (raw_l.tc_priority, legacy_tc_priority) {
+        (Some(priority), Some(_)) => {
+            warn!(
+                "listeners[{name}].shared.advanced.tc-priority: ignored — the top-level \
+                 `tc-priority` takes precedence"
+            );
+            Some(priority)
+        }
+        (top, legacy) => top.or(legacy),
+    };
+
+    // `fakeip-icmp: reply` needs a TC attach point to carry the
+    // synthesis program (spec §1.4): any shared data plane, or the
+    // local TC data plane. The local-TC arm is unreachable today
+    // (that data plane hard-errors above as not implemented), so in
+    // practice `reply` requires the shared role this phase; the
+    // check is written against the spec condition so it stays right
+    // when local-TC lands. The other precondition — a configured
+    // fake-IP range — is not decidable from the listener entry alone
+    // and is enforced by the runtime before attach.
+    if fakeip_icmp == FakeipIcmp::Reply {
+        let has_tc_attach = mode.shared_enabled()
+            || (mode.local_enabled() && local.data_plane == LocalDataPlane::Tc);
+        if !has_tc_attach {
+            anyhow::bail!(
+                "listeners[{name}].fakeip-icmp: `reply` requires a TC attach point \
+                 (the shared role, or local data-plane: tc); a local cgroup-only \
+                 listener cannot carry the fake-IP ICMP program"
+            );
+        }
+    }
+
+    Ok(EbpfListenerConfig {
+        mode,
+        network_tcp,
+        network_udp,
+        udp_timeout,
+        tc_priority,
+        bypass_rule_set,
+        bypass_tun_direct: raw_l.bypass_tun_direct.unwrap_or(true),
+        fakeip_icmp,
+        local,
+        shared,
+        tcp_splice_ignored,
+        legacy_advanced_ignored,
+    })
+}
+
+fn ebpf_mode_name(mode: meow_common::EbpfMode) -> &'static str {
+    match mode {
+        meow_common::EbpfMode::Local => "local",
+        meow_common::EbpfMode::Shared => "shared",
+        meow_common::EbpfMode::Hybrid => "hybrid",
+    }
+}
+
+/// Resolve one role's `enable`/`enabled` selector pair: both spellings
+/// may be set only if they agree (spec §1.2).
+fn ebpf_enable_selector(
+    name: &str,
+    role: &str,
+    enable: Option<bool>,
+    enabled: Option<bool>,
+) -> Result<Option<bool>, anyhow::Error> {
+    match (enable, enabled) {
+        (Some(a), Some(b)) if a != b => anyhow::bail!(
+            "listeners[{name}].{role}: `enable` and `enabled` disagree ({a} vs {b}); set only one"
+        ),
+        (enable, enabled) => Ok(enable.or(enabled)),
+    }
+}
+
+fn ebpf_parse_dns_mode(ctx: &str, value: &str) -> Result<meow_common::EbpfDnsMode, anyhow::Error> {
+    use meow_common::EbpfDnsMode;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "hijack" => Ok(EbpfDnsMode::Hijack),
+        "respect_policy" | "respect-policy" | "respect_bypass" | "respect-bypass" => {
+            Ok(EbpfDnsMode::RespectPolicy)
+        }
+        "off" => Ok(EbpfDnsMode::Off),
+        other => anyhow::bail!(
+            "{ctx}: unknown dns-mode '{other}'; expected hijack, respect_policy, or off"
+        ),
+    }
+}
+
+/// Resolve a role's `ipv6` from the new key and the legacy
+/// `ipv6-mode` (spec §1.2): the new key wins; `always`/`off` map
+/// directly and `auto` (local only) means enabled.
+fn ebpf_resolve_ipv6(
+    ctx: &str,
+    role: &str,
+    ipv6: Option<bool>,
+    ipv6_mode: Option<&str>,
+) -> Result<bool, anyhow::Error> {
+    if let Some(ipv6) = ipv6 {
+        if ipv6_mode.is_some() {
+            warn!("{ctx}.ipv6-mode: ignored — `ipv6` takes precedence (legacy key)");
+        }
+        return Ok(ipv6);
+    }
+    match ipv6_mode {
+        None => Ok(true),
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "always" => Ok(true),
+            "off" => Ok(false),
+            "auto" if role == "local" => Ok(true),
+            other => anyhow::bail!(
+                "{ctx}.ipv6-mode: unknown value '{other}'; expected {}",
+                if role == "local" {
+                    "always, auto, or off"
+                } else {
+                    "always or off"
+                }
+            ),
+        },
+    }
+}
+
+/// Validate a `bypass-rule-set` name list: entries must be non-empty
+/// rule-provider names (existence is a runtime/provider concern).
+fn ebpf_rule_set_names(ctx: &str, names: Option<&[String]>) -> Result<Vec<String>, anyhow::Error> {
+    let mut out = Vec::new();
+    for name in names.unwrap_or(&[]) {
+        if name.trim().is_empty() {
+            anyhow::bail!("{ctx}: rule-provider names must not be empty");
+        }
+        out.push(name.clone());
+    }
+    Ok(out)
+}
+
+/// Normalize one CIDR for the kernel LPM tries: host bits truncated,
+/// and an IPv4-mapped IPv6 prefix of /96 or longer folded to its IPv4
+/// form (spec §1.2) so it matches the IPv4 flows it describes.
+fn ebpf_normalize_cidr(net: ipnet::IpNet) -> ipnet::IpNet {
+    let net = net.trunc();
+    if let ipnet::IpNet::V6(v6) = net {
+        if v6.prefix_len() >= 96 {
+            if let Some(v4) = v6.addr().to_ipv4_mapped() {
+                return ipnet::IpNet::V4(
+                    ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96)
+                        .expect("prefix_len in 96..=128 folds to 0..=32")
+                        .trunc(),
+                );
+            }
+        }
+    }
+    net
+}
+
+/// Parse and normalize a CIDR list field. Bare addresses without a
+/// prefix length are rejected — the schema is `list[CIDR]` (spec
+/// §1.2), and guessing /32 vs /128 would silently change the policy.
+/// Exact duplicates after normalization are dropped, order preserved.
+fn ebpf_parse_cidr_list(
+    ctx: &str,
+    entries: Option<&[String]>,
+) -> Result<Vec<ipnet::IpNet>, anyhow::Error> {
+    let mut out: Vec<ipnet::IpNet> = Vec::new();
+    for entry in entries.unwrap_or(&[]) {
+        let entry = entry.trim();
+        if !entry.contains('/') {
+            anyhow::bail!("{ctx}: '{entry}' is not a CIDR (expected e.g. 10.0.0.0/8 or fd00::/8)");
+        }
+        let net: ipnet::IpNet = entry
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{ctx}: invalid CIDR '{entry}'"))?;
+        let net = ebpf_normalize_cidr(net);
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    Ok(out)
+}
+
+/// `bypass-exclude` (spec §1.2): normalized entries are capped per
+/// address family at the LPM capacity — counted after normalization
+/// and dedupe, since that is what the kernel table must hold.
+fn ebpf_parse_bypass_exclude(
+    ctx: &str,
+    entries: Option<&[String]>,
+) -> Result<Vec<String>, anyhow::Error> {
+    let nets = ebpf_parse_cidr_list(ctx, entries)?;
+    let max = meow_common::EBPF_BYPASS_EXCLUDE_MAX_NORMALIZED;
+    let v4 = nets
+        .iter()
+        .filter(|n| matches!(n, ipnet::IpNet::V4(_)))
+        .count();
+    let v6 = nets.len() - v4;
+    if v4 > max || v6 > max {
+        anyhow::bail!(
+            "{ctx}: {v4} IPv4 and {v6} IPv6 normalized entries exceed the \
+             {max}-per-address-family bypass-exclude limit"
+        );
+    }
+    Ok(nets.iter().map(ToString::to_string).collect())
+}
+
+/// Parse an integer list field whose entries must fit `0..=max`
+/// (UIDs, ports, Android user IDs).
+fn ebpf_parse_int_list(
+    ctx: &str,
+    entries: Option<&[i64]>,
+    max: i64,
+    what: &str,
+) -> Result<Vec<u32>, anyhow::Error> {
+    let mut out = Vec::new();
+    for &entry in entries.unwrap_or(&[]) {
+        if !(0..=max).contains(&entry) {
+            anyhow::bail!("{ctx}: {what} {entry} is out of range (0..={max})");
+        }
+        out.push(entry as u32);
+    }
+    Ok(out)
+}
+
+/// Parse `"start:end"` range entries with both bounds in `0..=max`
+/// and `start <= end` (spec §1.4).
+fn ebpf_parse_ranges(
+    ctx: &str,
+    entries: Option<&[String]>,
+    max: u32,
+    what: &str,
+) -> Result<Vec<(u32, u32)>, anyhow::Error> {
+    let mut out = Vec::new();
+    for entry in entries.unwrap_or(&[]) {
+        let entry = entry.trim();
+        let invalid = || {
+            anyhow::anyhow!(
+                "{ctx}: invalid {what} range '{entry}' (expected \"start:end\" with \
+                 0 <= start <= end <= {max})"
+            )
+        };
+        let (start, end) = entry.split_once(':').ok_or_else(invalid)?;
+        let start: u32 = start.trim().parse().map_err(|_| invalid())?;
+        let end: u32 = end.trim().parse().map_err(|_| invalid())?;
+        if start > end || end > max {
+            return Err(invalid());
+        }
+        out.push((start, end));
+    }
+    Ok(out)
+}
+
+fn ebpf_uid_ranges(
+    ctx: &str,
+    entries: Option<&[String]>,
+) -> Result<Vec<(u32, u32)>, anyhow::Error> {
+    ebpf_parse_ranges(ctx, entries, u32::MAX, "UID")
+}
+
+fn ebpf_port_ranges(
+    ctx: &str,
+    entries: Option<&[String]>,
+) -> Result<Vec<(u16, u16)>, anyhow::Error> {
+    Ok(
+        ebpf_parse_ranges(ctx, entries, u32::from(u16::MAX), "port")?
+            .into_iter()
+            .map(|(start, end)| (start as u16, end as u16))
+            .collect(),
+    )
+}
+
+fn ebpf_bypass_ports(ctx: &str, entries: Option<&[i64]>) -> Result<Vec<u16>, anyhow::Error> {
+    Ok(
+        ebpf_parse_int_list(ctx, entries, i64::from(u16::MAX), "port")?
+            .into_iter()
+            .map(|port| port as u16)
+            .collect(),
+    )
+}
+
+/// Legacy `state-capacity`: unset or `0` resolves to the default
+/// (spec §1.2).
+fn ebpf_state_capacity(ctx: &str, value: Option<i64>) -> Result<u32, anyhow::Error> {
+    match value {
+        None | Some(0) => Ok(meow_common::EBPF_DEFAULT_STATE_CAPACITY),
+        Some(capacity) if (1..=i64::from(u32::MAX)).contains(&capacity) => Ok(capacity as u32),
+        Some(capacity) => anyhow::bail!(
+            "{ctx}: state-capacity {capacity} is out of range (0 = default, or 1..={})",
+            u32::MAX
+        ),
+    }
+}
+
+/// Build the local role block (spec §1.2). `raw` is `None` when the
+/// mode enables local but no `local:` block was written — every field
+/// then takes its default (plus the legacy top-level fallbacks).
+fn ebpf_build_local(
+    name: &str,
+    raw: Option<&raw::RawEbpfLocal>,
+    legacy_dns_mode: Option<meow_common::EbpfDnsMode>,
+    legacy_bypass_private: Option<bool>,
+) -> Result<meow_common::EbpfLocalConfig, anyhow::Error> {
+    use meow_common::ebpf_config::{EbpfDnsMode, EbpfLocalConfig, LocalDataPlane};
+
+    let ctx = format!("listeners[{name}].local");
+    let default_raw;
+    let raw = match raw {
+        Some(raw) => raw,
+        None => {
+            default_raw = raw::RawEbpfLocal::default();
+            &default_raw
+        }
+    };
+
+    let data_plane = match raw.data_plane.as_deref() {
+        None => LocalDataPlane::Cgroup,
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "cgroup" => LocalDataPlane::Cgroup,
+            // Modeled but not implemented this phase: hard error,
+            // never a silent cgroup fallback (the two data planes
+            // have different attach/routing side effects).
+            "tc" => anyhow::bail!(
+                "{ctx}.data-plane: `tc` is not implemented yet in meow-rs \
+                 (only `cgroup`); refusing to silently fall back"
+            ),
+            other => anyhow::bail!(
+                "{ctx}.data-plane: unknown data-plane '{other}'; expected cgroup or tc"
+            ),
+        },
+    };
+    let cgroup_path = match raw.cgroup_path.as_deref() {
+        None | Some("") => None,
+        Some(path) if Path::new(path).is_absolute() => Some(path.to_string()),
+        Some(path) => anyhow::bail!(
+            "{ctx}.cgroup-path: '{path}' is not an absolute path \
+             (expected a cgroup v2 directory, or empty for auto-detect)"
+        ),
+    };
+    let dns_mode = match raw.dns_mode.as_deref() {
+        Some(value) => ebpf_parse_dns_mode(&format!("{ctx}.dns-mode"), value)?,
+        None => legacy_dns_mode.unwrap_or(EbpfDnsMode::Hijack),
+    };
+
+    // Android-only selectors (spec §1.4): setting them where they can
+    // never resolve is a hard error, not a silent no-op.
+    let android_fields: [(&str, bool); 3] = [
+        (
+            "include-android-user",
+            raw.include_android_user
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "include-package",
+            raw.include_package.as_ref().is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "exclude-package",
+            raw.exclude_package.as_ref().is_some_and(|v| !v.is_empty()),
+        ),
+    ];
+    if !cfg!(target_os = "android") {
+        for (key, set) in android_fields {
+            if set {
+                anyhow::bail!("{ctx}.{key}: Android-only field set on a non-Android build");
+            }
+        }
+    }
+    let include_android_user = ebpf_parse_int_list(
+        &format!("{ctx}.include-android-user"),
+        raw.include_android_user.as_deref(),
+        i64::from(u32::MAX),
+        "Android user ID",
+    )?;
+    let packages = |key: &str, list: Option<&[String]>| -> Result<Vec<String>, anyhow::Error> {
+        let mut out = Vec::new();
+        for package in list.unwrap_or(&[]) {
+            if package.trim().is_empty() {
+                anyhow::bail!("{ctx}.{key}: package names must not be empty");
+            }
+            out.push(package.clone());
+        }
+        Ok(out)
+    };
+
+    Ok(EbpfLocalConfig {
+        data_plane,
+        cgroup_path,
+        dns_mode,
+        ipv6: ebpf_resolve_ipv6(&ctx, "local", raw.ipv6, raw.ipv6_mode.as_deref())?,
+        bypass_private_address: raw
+            .bypass_private_address
+            .or(legacy_bypass_private)
+            .unwrap_or(true),
+        bypass_rule_set: ebpf_rule_set_names(
+            &format!("{ctx}.bypass-rule-set"),
+            raw.bypass_rule_set.as_deref(),
+        )?,
+        bypass_exclude: ebpf_parse_bypass_exclude(
+            &format!("{ctx}.bypass-exclude"),
+            raw.bypass_exclude.as_deref(),
+        )?,
+        include_uid: ebpf_parse_int_list(
+            &format!("{ctx}.include-uid"),
+            raw.include_uid.as_deref(),
+            i64::from(u32::MAX),
+            "UID",
+        )?,
+        exclude_uid: ebpf_parse_int_list(
+            &format!("{ctx}.exclude-uid"),
+            raw.exclude_uid.as_deref(),
+            i64::from(u32::MAX),
+            "UID",
+        )?,
+        include_uid_range: ebpf_uid_ranges(
+            &format!("{ctx}.include-uid-range"),
+            raw.include_uid_range.as_deref(),
+        )?,
+        exclude_uid_range: ebpf_uid_ranges(
+            &format!("{ctx}.exclude-uid-range"),
+            raw.exclude_uid_range.as_deref(),
+        )?,
+        include_android_user,
+        include_package: packages("include-package", raw.include_package.as_deref())?,
+        exclude_package: packages("exclude-package", raw.exclude_package.as_deref())?,
+        bypass_port: ebpf_bypass_ports(&format!("{ctx}.bypass-port"), raw.bypass_port.as_deref())?,
+        bypass_port_range: ebpf_port_ranges(
+            &format!("{ctx}.bypass-port-range"),
+            raw.bypass_port_range.as_deref(),
+        )?,
+        state_capacity: ebpf_state_capacity(&format!("{ctx}.state-capacity"), raw.state_capacity)?,
+    })
+}
+
+/// Build the shared role block (spec §1.3). Returns the config plus
+/// the legacy `advanced` fold-outs the top level needs: the legacy
+/// `tc-priority` candidate and whether dead `advanced` keys were
+/// present-and-ignored.
+fn ebpf_build_shared(
+    name: &str,
+    raw: Option<&raw::RawEbpfShared>,
+    legacy_dns_mode: Option<meow_common::EbpfDnsMode>,
+    legacy_bypass_private: Option<bool>,
+) -> Result<(meow_common::EbpfSharedConfig, Option<u16>, bool), anyhow::Error> {
+    use meow_common::ebpf_config::{EbpfDnsMode, EbpfSharedConfig, SharedDataPlane};
+
+    let ctx = format!("listeners[{name}].shared");
+    let default_raw;
+    let raw = match raw {
+        Some(raw) => raw,
+        None => {
+            default_raw = raw::RawEbpfShared::default();
+            &default_raw
+        }
+    };
+
+    // Legacy `advanced:` fold-ins (spec §1.3).
+    let mut legacy_tc_priority = None;
+    let mut legacy_advanced_ignored = false;
+    let mut legacy_data_plane = None;
+    if let Some(advanced) = &raw.advanced {
+        if advanced.routing_mark.is_some() || advanced.routing_table.is_some() {
+            legacy_advanced_ignored = true;
+            warn!(
+                "{ctx}.advanced: `routing-mark`/`routing-table` are legacy keys — \
+                 marks and tables are auto-allocated now, so they are ignored; \
+                 remove them to suppress this warning"
+            );
+        }
+        if let Some(priority) = advanced.tc_priority {
+            if !(0..=i64::from(u16::MAX)).contains(&priority) {
+                anyhow::bail!(
+                    "{ctx}.advanced.tc-priority: {priority} is out of range (0..={})",
+                    u16::MAX
+                );
+            }
+            legacy_tc_priority = Some(priority as u16);
+        }
+        legacy_data_plane = advanced.data_plane.as_deref();
+    }
+
+    let parse_data_plane = |ctx: &str, value: &str| -> Result<SharedDataPlane, anyhow::Error> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "packet_rewrite" | "packet-rewrite" => Ok(SharedDataPlane::PacketRewrite),
+            "socket_assign" | "socket-assign" => anyhow::bail!(
+                "{ctx}: `socket_assign` is not implemented yet in meow-rs \
+                 (only `packet_rewrite`); refusing to silently fall back"
+            ),
+            other => anyhow::bail!(
+                "{ctx}: unknown data-plane '{other}'; expected packet_rewrite or socket_assign"
+            ),
+        }
+    };
+    let data_plane = match (raw.data_plane.as_deref(), legacy_data_plane) {
+        (Some(value), Some(_)) => {
+            warn!(
+                "{ctx}.advanced.data-plane: ignored — `shared.data-plane` takes \
+                 precedence (legacy key)"
+            );
+            parse_data_plane(&format!("{ctx}.data-plane"), value)?
+        }
+        (Some(value), None) => parse_data_plane(&format!("{ctx}.data-plane"), value)?,
+        (None, Some(value)) => parse_data_plane(&format!("{ctx}.advanced.data-plane"), value)?,
+        (None, None) => SharedDataPlane::PacketRewrite,
+    };
+
+    // `interface` is required and must name real downstream devices
+    // (spec §1.3): non-empty list, no empty names, never `lo`.
+    let mut interfaces: Vec<String> = Vec::new();
+    for interface in raw.interface.as_deref().unwrap_or(&[]) {
+        let interface = interface.trim();
+        if interface.is_empty() {
+            anyhow::bail!("{ctx}.interface: interface names must not be empty");
+        }
+        if interface == "lo" {
+            anyhow::bail!("{ctx}.interface: `lo` cannot be a shared downstream interface");
+        }
+        if interface.len() > 15
+            || interface
+                .chars()
+                .any(|c| c.is_whitespace() || c == '/' || c == '\0')
+        {
+            anyhow::bail!("{ctx}.interface: '{interface}' is not a valid interface name");
+        }
+        if !interfaces.iter().any(|seen| seen == interface) {
+            interfaces.push(interface.to_string());
+        }
+    }
+    if interfaces.is_empty() {
+        anyhow::bail!(
+            "{ctx}.interface: required when the shared role is enabled \
+             (list the downstream interfaces to intercept)"
+        );
+    }
+
+    let dns_mode = match raw.dns_mode.as_deref() {
+        Some(value) => ebpf_parse_dns_mode(&format!("{ctx}.dns-mode"), value)?,
+        None => legacy_dns_mode.unwrap_or(EbpfDnsMode::Hijack),
+    };
+    let source_cidrs = |key: &str, list: Option<&[String]>| -> Result<Vec<String>, anyhow::Error> {
+        let nets = ebpf_parse_cidr_list(&format!("{ctx}.{key}"), list)?;
+        let max = meow_common::EBPF_SOURCE_CIDR_MAX;
+        if nets.len() > max {
+            anyhow::bail!(
+                "{ctx}.{key}: {} normalized entries exceed the {max}-entry limit",
+                nets.len()
+            );
+        }
+        Ok(nets.iter().map(ToString::to_string).collect())
+    };
+    let mac_addresses =
+        |key: &str, list: Option<&[String]>| -> Result<Vec<[u8; 6]>, anyhow::Error> {
+            let mut out = Vec::new();
+            for entry in list.unwrap_or(&[]) {
+                out.push(ebpf_parse_mac(&format!("{ctx}.{key}"), entry)?);
+            }
+            let max = meow_common::EBPF_MAC_ADDRESS_MAX;
+            if out.len() > max {
+                anyhow::bail!(
+                    "{ctx}.{key}: {} entries exceed the {max}-entry limit",
+                    out.len()
+                );
+            }
+            Ok(out)
+        };
+
+    let config = EbpfSharedConfig {
+        data_plane,
+        dns_mode,
+        interface: interfaces,
+        allow_default_upstream: raw.allow_default_upstream.unwrap_or(false),
+        ipv6: ebpf_resolve_ipv6(&ctx, "shared", raw.ipv6, raw.ipv6_mode.as_deref())?,
+        bypass_private_address: raw
+            .bypass_private_address
+            .or(legacy_bypass_private)
+            .unwrap_or(true),
+        bypass_rule_set: ebpf_rule_set_names(
+            &format!("{ctx}.bypass-rule-set"),
+            raw.bypass_rule_set.as_deref(),
+        )?,
+        bypass_exclude: ebpf_parse_bypass_exclude(
+            &format!("{ctx}.bypass-exclude"),
+            raw.bypass_exclude.as_deref(),
+        )?,
+        include_source_cidr: source_cidrs(
+            "include-source-cidr",
+            raw.include_source_cidr.as_deref(),
+        )?,
+        exclude_source_cidr: source_cidrs(
+            "exclude-source-cidr",
+            raw.exclude_source_cidr.as_deref(),
+        )?,
+        include_mac_address: mac_addresses(
+            "include-mac-address",
+            raw.include_mac_address.as_deref(),
+        )?,
+        exclude_mac_address: mac_addresses(
+            "exclude-mac-address",
+            raw.exclude_mac_address.as_deref(),
+        )?,
+        bypass_port: ebpf_bypass_ports(&format!("{ctx}.bypass-port"), raw.bypass_port.as_deref())?,
+        bypass_port_range: ebpf_port_ranges(
+            &format!("{ctx}.bypass-port-range"),
+            raw.bypass_port_range.as_deref(),
+        )?,
+        state_capacity: ebpf_state_capacity(&format!("{ctx}.state-capacity"), raw.state_capacity)?,
+    };
+    Ok((config, legacy_tc_priority, legacy_advanced_ignored))
+}
+
+/// Parse one MAC address: six hex octets separated by `:` or `-`
+/// (the spellings `net.ParseMAC` accepts for Ethernet addresses).
+fn ebpf_parse_mac(ctx: &str, value: &str) -> Result<[u8; 6], anyhow::Error> {
+    let value = value.trim();
+    let separator = if value.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = value.split(separator).collect();
+    let invalid = || anyhow::anyhow!("{ctx}: invalid MAC address '{value}'");
+    if parts.len() != 6 {
+        return Err(invalid());
+    }
+    let mut mac = [0u8; 6];
+    for (byte, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 {
+            return Err(invalid());
+        }
+        *byte = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
+    }
+    Ok(mac)
 }
 
 /// Build a validated `SsListenerConfig` from a raw `listeners:` entry.
@@ -9830,6 +10833,20 @@ fn build_named_listeners(
                 ("decryption", raw_l.decryption.is_some()),
                 ("alpn", raw_l.alpn.is_some()),
                 ("reality-config", raw_l.reality_config.is_some()),
+                // eBPF-only fields (spec §1) on a TUN entry.
+                ("mode", raw_l.mode.is_some()),
+                ("network", raw_l.network.is_some()),
+                ("tc-priority", raw_l.tc_priority.is_some()),
+                ("bypass-rule-set", raw_l.bypass_rule_set.is_some()),
+                ("bypass-tun-direct", raw_l.bypass_tun_direct.is_some()),
+                ("fakeip-icmp", raw_l.fakeip_icmp.is_some()),
+                (
+                    "bypass-private-address",
+                    raw_l.bypass_private_address.is_some(),
+                ),
+                ("tcp-splice", raw_l.tcp_splice.is_some()),
+                ("local", raw_l.local.is_some()),
+                ("shared", raw_l.shared.is_some()),
             ] {
                 if set {
                     warn!(
@@ -9890,6 +10907,60 @@ fn build_named_listeners(
                 );
             }
         }
+        // eBPF-only fields set on another listener type warn — same
+        // shape as the `firewall` check below. (`udp-timeout` and the
+        // legacy top-level `dns-mode` are shared keys, handled by
+        // their own checks further down.)
+        if !matches!(spec, ListenerSpec::Ebpf(_)) {
+            for (key, set) in [
+                ("mode", raw_l.mode.is_some()),
+                ("network", raw_l.network.is_some()),
+                ("tc-priority", raw_l.tc_priority.is_some()),
+                ("bypass-rule-set", raw_l.bypass_rule_set.is_some()),
+                ("bypass-tun-direct", raw_l.bypass_tun_direct.is_some()),
+                ("fakeip-icmp", raw_l.fakeip_icmp.is_some()),
+                (
+                    "bypass-private-address",
+                    raw_l.bypass_private_address.is_some(),
+                ),
+                ("tcp-splice", raw_l.tcp_splice.is_some()),
+                ("local", raw_l.local.is_some()),
+                ("shared", raw_l.shared.is_some()),
+            ] {
+                if set {
+                    warn!(
+                        "listeners[{}].{key}: only meaningful on `type: ebpf`, ignored; \
+                         remove it to suppress this warning",
+                        raw_l.name
+                    );
+                }
+            }
+        }
+        // Conversely, socket-inbound fields the shared checks below do
+        // not already cover warn on `type: ebpf` (which owns no
+        // configured socket — its internal listeners are its own).
+        if matches!(spec, ListenerSpec::Ebpf(_)) {
+            for (key, set) in [
+                ("cipher", raw_l.cipher.is_some()),
+                ("password", raw_l.password.is_some()),
+                ("simple-obfs", raw_l.simple_obfs.is_some()),
+                ("shadow-tls", raw_l.shadow_tls.is_some()),
+                ("res-tls", raw_l.res_tls.is_some()),
+                ("jls-config", raw_l.jls_config.is_some()),
+                ("kcp-tun", raw_l.kcp_tun.is_some()),
+                ("mux-option", raw_l.mux_option.is_some()),
+                ("listen", raw_l.listen.is_some()),
+                ("port", raw_l.port.is_some()),
+            ] {
+                if set {
+                    warn!(
+                        "listeners[{}].{key}: not meaningful on `type: ebpf`, ignored; \
+                         remove it to suppress this warning",
+                        raw_l.name
+                    );
+                }
+            }
+        }
         if raw_l.firewall.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
             warn!(
                 "listeners[{}].firewall: only meaningful on `type: tproxy`, ignored; \
@@ -9909,6 +10980,9 @@ fn build_named_listeners(
             // idle bound) — no warning on it either.
             (ListenerSpec::TProxy { udp: true, .. }, _)
             | (ListenerSpec::WireGuard(_), _)
+            // `type: ebpf` consumes `udp-timeout` as its UDP session
+            // idle timeout (spec §1.1).
+            | (ListenerSpec::Ebpf(_), _)
             | (_, None) => {}
             // `type: redir` already warned that `udp-timeout` is ignored
             // on it at spec-parse — don't warn a second time here.
@@ -10060,7 +11134,11 @@ fn build_named_listeners(
             ("gso", raw_l.gso.is_some()),
             ("file-descriptor", raw_l.file_descriptor.is_some()),
         ] {
-            if set {
+            // `dns-mode` is also the legacy top-level eBPF key
+            // (spec §1.1) — consumed there, not a misplaced TUN key.
+            // (`include-uid`/`exclude-uid` stay TUN-only at the top
+            // level: the eBPF spellings nest under `local:`.)
+            if set && !(key == "dns-mode" && matches!(spec, ListenerSpec::Ebpf(_))) {
                 warn!(
                     "listeners[{}].{key}: only meaningful on `type: tun`, ignored; \
                      remove it to suppress this warning",
@@ -10116,6 +11194,12 @@ fn build_named_listeners(
         let (listen, port) = match &spec {
             ListenerSpec::Anytls(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             ListenerSpec::Vless(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
+            // `type: ebpf` owns no configured socket (its internal
+            // token listeners bind ephemeral ports of their own) —
+            // inert `0`/`""` like the named-TUN arm above, so it
+            // stays out of the duplicate-port registry. A written
+            // `listen`/`port` already warned above.
+            ListenerSpec::Ebpf(_) => (String::new(), 0),
             _ => resolve_listener_bind(listen_raw, raw_l.port)?,
         };
         // `listeners[].rule` selects a `sub-rules:` block BY NAME — not a
@@ -10144,7 +11228,8 @@ fn build_named_listeners(
         // mark contract — steered/responder sockets are not marked, so
         // the key warns and ignores there.
         let routing_mark = match spec {
-            ListenerSpec::TProxy { .. } | ListenerSpec::WireGuard(_) => {
+            // eBPF likewise has no client-facing bind to mark.
+            ListenerSpec::TProxy { .. } | ListenerSpec::WireGuard(_) | ListenerSpec::Ebpf(_) => {
                 if raw_l.routing_mark.is_some() {
                     warn!(
                         "listeners[{}].routing-mark: has no effect on `type: {}` — \
@@ -10221,6 +11306,12 @@ pub async fn build_config(
     // error path out of `build_config_inner` — a rejected config's UA
     // would otherwise linger on the emitters of whatever config stays
     // live (issue #974 review).
+    // Smart-group LightGBM model URL (meow-plus): process-global,
+    // installed before groups are built so the first uselightgbm
+    // group downloads from the configured source.
+    if let Some(url) = raw.lgbm_url.as_deref() {
+        meow_proxy::set_lgbm_url(url);
+    }
     let previous_ua = meow_common::global_ua();
     meow_common::set_global_ua(validate_global_ua(raw.global_ua.as_deref())?);
     let built = build_config_inner(raw, cache_dir).await;
@@ -10681,7 +11772,7 @@ pub fn extract_health_check_specs(
         .filter(|g| {
             matches!(
                 g.group_type.as_str(),
-                "fallback" | "url-test" | "load-balance"
+                "fallback" | "url-test" | "load-balance" | "smart"
             )
         })
         .filter_map(|g| {
@@ -10704,7 +11795,7 @@ pub fn extract_health_check_specs(
                 // probing matches this port's historical behaviour and
                 // flipping it silently would change idle traffic for
                 // every existing config (Class B, ADR-0002; #555).
-                lazy: g.lazy.unwrap_or(false),
+                lazy: g.lazy.unwrap_or(g.group_type == "smart"),
             })
         })
         .collect()

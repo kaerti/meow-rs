@@ -227,6 +227,10 @@ pub use group::load_balance::{LbStrategy, LoadBalanceGroup};
 pub use group::relay::RelayGroup;
 pub use group::selector::SelectorGroup;
 pub use group::selector_store::{SelectionBacking, SelectorStore, SelectorWriter};
+pub use group::smart::{
+    flush_smart_cache, set_lgbm_url, upgrade_lgbm_model, SmartDecision, SmartGroup,
+    SmartOptions, SmartState,
+};
 pub use group::urltest::UrlTestGroup;
 pub use http_adapter::HttpAdapter;
 pub use reject::RejectAdapter;

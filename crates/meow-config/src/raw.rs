@@ -943,6 +943,15 @@ pub struct RawConfig {
     pub ipv6: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_controller: Option<String>,
+    /// `lgbm-url:` — LightGBM model download URL for smart groups
+    /// (meow-plus). Default is the vernesong Model.bin release asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lgbm_url: Option<String>,
+    /// `lgbm-auto-update:` / `lgbm-update-interval:` (hours).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lgbm_auto_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lgbm_update_interval: Option<u64>,
     /// `external-controller-tls` — a separate HTTPS controller listener
     /// (issue #974). Kept as a string until endpoint bind so `-t`
     /// validates shape only; `""`/unset disables it. Weak scalar coercion
@@ -1704,9 +1713,201 @@ pub struct RawListener {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mux_option: Option<serde_json::Value>,
 
+    // ── ebpf-listener fields (only meaningful when `type: ebpf`) ──
+    // Schema: design/02-ebpf-spec.md §1. The raw layer only shapes the
+    // fields; role resolution, enum/range/format checks and legacy
+    // folding happen in `build_ebpf_listener_spec`. `udp-timeout` and
+    // the legacy top-level `dns-mode` above are shared keys — on
+    // `type: ebpf` they are consumed by the ebpf builder, not the
+    // tproxy/named-TUN paths.
+    /// `mode` — `local`/`shared`/`hybrid` role selection; mutually
+    /// exclusive with `local.enable`/`shared.enable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// `network` — intercepted transports, a list of `tcp`/`udp`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Vec<String>>,
+    /// `tc-priority` — TC program priority, smaller runs first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tc_priority: Option<u16>,
+    /// `bypass-rule-set` — rule-provider names bypassing for every
+    /// enabled role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_rule_set: Option<Vec<String>>,
+    /// `bypass-tun-direct` — TUN-coexistence direct policy (default
+    /// `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_tun_direct: Option<bool>,
+    /// `fakeip-icmp` — `off`/`reply`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fakeip_icmp: Option<String>,
+    /// Legacy top-level `bypass-private-address` — applies to every
+    /// enabled role that does not set its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_private_address: Option<bool>,
+    /// Legacy `tcp-splice` — accepted, ignored, warned once. Opaque
+    /// value: any shape counts as "present".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_splice: Option<serde_json::Value>,
+    /// `local:` role policy block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<RawEbpfLocal>,
+    /// `shared:` role policy block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<RawEbpfShared>,
+
     /// Keys no listener type's schema models land here — let the typed
     /// consumer warn-and-ignore them by name (forward-compat, ADR-0002)
     /// instead of serde dropping them silently.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+/// `local:` block of a `type: ebpf` listener (kebab-case, all
+/// `Option` — presence is meaningful for the role-enablement and
+/// disabled-role checks in `build_ebpf_listener_spec`).
+///
+/// Integer lists are `i64` so negative or out-of-range entries fail in
+/// the typed builder with the listener/field name in scope instead of
+/// aborting the whole document at serde time.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RawEbpfLocal {
+    /// Role selector (sing-box spelling); `enable`/`enabled` must
+    /// agree when both are set, and neither may combine with the
+    /// top-level `mode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// `cgroup` (default) / `tc`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_plane: Option<String>,
+    /// cgroup v2 directory (absolute path); absent/empty = auto-detect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<String>,
+    /// `hijack` (default) / `respect_policy` / `off`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<bool>,
+    /// Legacy `ipv6-mode` — `always`/`auto`/`off`, folded into `ipv6`
+    /// when the new key is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_private_address: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_rule_set: Option<Vec<String>>,
+    /// Forced-intercept destination CIDRs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_exclude: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_uid: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_uid: Option<Vec<i64>>,
+    /// `"start:end"` UID ranges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_uid_range: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_uid_range: Option<Vec<String>>,
+    /// Android only: user IDs to include.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_android_user: Option<Vec<i64>>,
+    /// Android only: package names resolved to UIDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_package: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_package: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_port: Option<Vec<i64>>,
+    /// `"start:end"` port ranges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_port_range: Option<Vec<String>>,
+    /// Legacy `state-capacity` — kernel state-map capacity, `0` =
+    /// default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_capacity: Option<i64>,
+    /// Unmodelled keys — warned on by the typed builder (ADR-0002).
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+/// `shared:` block of a `type: ebpf` listener. Same raw-layer contract
+/// as [`RawEbpfLocal`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RawEbpfShared {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// `packet_rewrite` (default) / `socket_assign`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_plane: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_mode: Option<String>,
+    /// Downstream interfaces; required non-empty when the shared role
+    /// is enabled, never containing `lo`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_default_upstream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<bool>,
+    /// Legacy `ipv6-mode` — `always`/`off` (no `auto` on shared).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_private_address: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_rule_set: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_exclude: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_source_cidr: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_source_cidr: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_mac_address: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_mac_address: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_port: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_port_range: Option<Vec<String>>,
+    /// Legacy `state-capacity` — kernel state-map capacity, `0` =
+    /// default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_capacity: Option<i64>,
+    /// Legacy `advanced:` block — `tc-priority`/`data-plane` fold into
+    /// the new fields; `routing-mark`/`routing-table` are accepted and
+    /// ignored with a warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<RawEbpfAdvanced>,
+    /// Unmodelled keys — warned on by the typed builder (ADR-0002).
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+/// Legacy `shared.advanced:` block of a `type: ebpf` listener.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RawEbpfAdvanced {
+    /// Folds into the top-level `tc-priority` when that is unset.
+    /// `i64` so an out-of-`u16` value errors with field context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tc_priority: Option<i64>,
+    /// Folds into `shared.data-plane` when that is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_plane: Option<String>,
+    /// Dead key (auto-allocated now) — presence is warned about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_mark: Option<serde_json::Value>,
+    /// Dead key (auto-allocated now) — presence is warned about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_table: Option<serde_json::Value>,
+    /// Unmodelled keys — warned on by the typed builder (ADR-0002).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }
@@ -2047,6 +2248,39 @@ pub struct RawProxyGroup {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    // --- smart group fields (meow-plus; spec design/03-smart-spec.md A) ---
+    /// `policy-priority: "pattern:factor;..."` (smart only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_priority: Option<String>,
+    /// `uselightgbm:` — note the upstream spelling has no hyphen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uselightgbm: Option<bool>,
+    /// `collectdata:` — local CSV sample collection (smart only).
+    /// The CSV contains plaintext host/IP/node names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collectdata: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_asn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_udp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_ipv6: Option<bool>,
+    /// Parsed for compatibility; smart stores but does not read it
+    /// (only url-test acts on it in the reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalize_unstable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_udp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_failed_times: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
     /// Keys no field above models land here — `validation` warns on them
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]

@@ -2571,6 +2571,7 @@ name = "meow-listener"
 version = "0.32.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "anyhow",
  "async-trait",
  "base64 0.22.1",
  "boring",
@@ -2670,6 +2671,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "shadowsocks",

@@ -176,6 +176,26 @@ fn parse_proxy_group_inner(
         ));
     }
 
+    if config.group_type != "smart" {
+        for (field, present) in [
+            ("policy-priority", config.policy_priority.is_some()),
+            ("uselightgbm", config.uselightgbm.is_some()),
+            ("collectdata", config.collectdata.is_some()),
+            ("sample-rate", config.sample_rate.is_some()),
+            ("prefer-asn", config.prefer_asn.is_some()),
+            ("sticky", config.sticky.is_some()),
+        ] {
+            if present {
+                tracing::warn!(
+                    "group '{}': '{}' is smart-only and inert on type '{}'",
+                    config.name,
+                    field,
+                    config.group_type
+                );
+            }
+        }
+    }
+
     match config.group_type.as_str() {
         "select" => {
             // Class B (ADR-0002): `select` never runs a health-check loop —
@@ -229,6 +249,50 @@ fn parse_proxy_group_inner(
                     .with_expected_status(config.expected_status.clone().unwrap_or_default())
                     .with_display(group_display(config)),
             ))
+        }
+        "smart" => {
+            // meow-plus smart group (design/03-smart-spec.md). All
+            // smart fields are modelled; penalize-unstable is stored
+            // but intentionally unused by smart (reference behaviour).
+            let empty_fallback = match config.empty_fallback.as_deref() {
+                Some(name) => Some(
+                    existing_proxies
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "group '{}' empty-fallback references unknown proxy '{}'",
+                                config.name, name
+                            )
+                        })?,
+                ),
+                None => None,
+            };
+            let options = SmartOptions {
+                policy_priority: config.policy_priority.clone().unwrap_or_default(),
+                use_lightgbm: config.uselightgbm.unwrap_or(false),
+                collect_data: config.collectdata.unwrap_or(false),
+                sample_rate: config.sample_rate.unwrap_or(1.0),
+                prefer_asn: config.prefer_asn.unwrap_or(false),
+                tolerance: config.tolerance.unwrap_or(0),
+                sticky: config.sticky.unwrap_or(false),
+                prefer_udp: config.prefer_udp.unwrap_or(false),
+                prefer_ipv6: config.prefer_ipv6.unwrap_or(false),
+                penalize_unstable: config.penalize_unstable.unwrap_or(false),
+                disable_udp: config.disable_udp.unwrap_or(false),
+                max_failed_times: config.max_failed_times.unwrap_or(5),
+                empty_fallback,
+            };
+            let group = SmartGroup::new_with_providers(&config.name, proxies, options, slots)
+                .with_runtime_options(
+                    config
+                        .url
+                        .clone()
+                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                    config.expected_status.clone().unwrap_or_default(),
+                )
+                .with_display(group_display(config));
+            Ok(Arc::new(group))
         }
         "relay" => {
             // Relay is a fixed static chain — `use:`/`include-all` provider

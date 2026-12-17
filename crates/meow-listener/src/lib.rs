@@ -43,6 +43,8 @@ pub(crate) fn monotonic_ms() -> u64 {
 pub mod anytls;
 #[cfg(feature = "listener-anytls")]
 pub(crate) mod anytls_uot;
+#[cfg(feature = "listener-ebpf")]
+pub mod ebpf;
 #[cfg(feature = "listener-http")]
 pub mod http_proxy;
 #[cfg(feature = "listener-mixed")]

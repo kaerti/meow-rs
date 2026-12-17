@@ -4,6 +4,7 @@
 //! plus the built-in web dashboard.
 
 pub mod cors;
+mod ebpf_routes;
 pub mod endpoint;
 pub mod external_ui;
 pub use external_ui::ExternalUiConfig;

@@ -13,6 +13,13 @@ default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tprox
 listener-http = ["dep:meow-tunnel"]
 listener-socks5 = ["dep:meow-tunnel", "dep:bytes"]
 listener-tproxy = ["dep:meow-tunnel"]
+# eBPF kernel-intercept inbound (`listeners: - type: ebpf`, Linux/Android
+# only at runtime; the config layer hard-errors elsewhere). Opt-in and
+# deliberately NOT in the app's `full`/`minimal` bundles yet — the data
+# plane (aya + embedded BPF objects) lands separately and its binary-size
+# cost is measured before any bundle carries it. `anyhow` is for the
+# `prepare` signature the app spawns against.
+listener-ebpf = ["dep:meow-tunnel", "dep:anyhow", "dep:meow-dns", "dep:ipnet"]
 listener-mixed = ["listener-http", "listener-socks5"]
 # lwIP from libc malloc instead of static pools (meow-lwip `libc-malloc`).
 # Weak dep — silently inert unless `listener-tun` also pulls lwip in.
@@ -104,6 +111,8 @@ listener-vless = [
 ]
 
 [dependencies]
+# listener-ebpf: `EbpfListener::prepare` error type.
+anyhow = { workspace = true, optional = true }
 meow-common = { workspace = true }
 meow-trie = { workspace = true }
 meow-tunnel = { workspace = true, optional = true }

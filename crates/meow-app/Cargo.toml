@@ -139,6 +139,11 @@ listener-anytls = ["meow-listener/listener-anytls"]
 # standard TLS 1.3 or REALITY outer termination, UUID auth and TCP tunnel
 # routing. In `full`; `minimal` leaves it out (ADR-0007).
 listener-vless = ["meow-listener/listener-vless"]
+# eBPF kernel-intercept inbound (`listeners: - type: ebpf`, Linux/Android
+# only). Deliberately NOT in `full`/`minimal` yet: the data plane's
+# binary-size cost (aya + embedded BPF objects) is measured before any
+# bundle carries it (ADR-0007 caps); enable explicitly for Linux builds.
+listener-ebpf = ["meow-listener/listener-ebpf"]
 
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]

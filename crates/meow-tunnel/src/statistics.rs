@@ -30,7 +30,7 @@ use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
@@ -71,6 +71,14 @@ impl Default for RuleMatchCounters {
 /// The single `Arc::new` happens once per connection inside
 /// [`Statistics::track_connection`], which is setup-path, not steady-state
 /// (ADR-0008 §3 scopes the zero-alloc rule to per-iteration counts).
+/// Cumulative per-source-IP traffic for `GET /connections/sources`
+/// (meow-plus): includes closed connections, capped at 4096 sources.
+#[derive(Debug, Default)]
+pub struct SourceTraffic {
+    pub upload: AtomicI,
+    pub download: AtomicI,
+}
+
 #[derive(Debug, Default)]
 pub struct ConnCounters {
     pub upload: AtomicI,
@@ -88,6 +96,8 @@ pub struct ConnCounters {
     proxy: Option<Arc<ProxyTraffic>>,
     /// Where the traffic ledger files this flow, while it records.
     ledger: Option<LedgerTag>,
+    /// Per-source-IP totals cell (meow-plus `/connections/sources`).
+    source: Option<Arc<SourceTraffic>>,
 }
 
 /// A flow's row in the traffic ledger (`meow_common::traffic_ledger`): its
@@ -243,6 +253,7 @@ impl ConnCounters {
     fn filed(
         notes: Option<ConnNotes>,
         proxy: Option<Arc<ProxyTraffic>>,
+        source: Option<Arc<SourceTraffic>>,
         metadata: &Metadata,
         udp: bool,
         route: impl FnOnce() -> Option<Route>,
@@ -259,6 +270,7 @@ impl ConnCounters {
             notes,
             proxy,
             ledger,
+            source,
         });
         // A connection whose app is known is a request now.
         counters.settle_ledger();
@@ -519,6 +531,8 @@ pub struct Statistics {
     /// `Mutex` only guards the Arc pointer for the one-time tunnel
     /// install; the mode value itself lives in the cell behind it.
     process_policy: Mutex<Arc<ProcessLookupPolicy>>,
+    /// Per-source-IP cumulative traffic (meow-plus).
+    source_traffic: DashMap<IpAddr, Arc<SourceTraffic>>,
 }
 
 /// How many closed connections with notes [`Statistics`] keeps.
@@ -580,6 +594,7 @@ impl Statistics {
             udp_nat: Mutex::new(HashMap::new()),
             ledger_names: DashMap::new(),
             process_policy: Mutex::new(Arc::new(ProcessLookupPolicy::default())),
+            source_traffic: DashMap::new(),
         }
     }
 
@@ -603,18 +618,58 @@ impl Statistics {
         self.download_total.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// The per-source totals cell for `ip`, created on first use;
+    /// `None` once 4096 sources are tracked (totals still count).
+    fn source_counters(&self, ip: Option<IpAddr>) -> Option<Arc<SourceTraffic>> {
+        let ip = ip?;
+        if let Some(entry) = self.source_traffic.get(&ip) {
+            return Some(Arc::clone(entry.value()));
+        }
+        if self.source_traffic.len() >= 4096 {
+            return None;
+        }
+        Some(Arc::clone(
+            self.source_traffic.entry(ip).or_default().value(),
+        ))
+    }
+
+    /// `(source, upload, download)` cumulative rows for
+    /// `GET /connections/sources`: nonzero only, IP ascending.
+    pub fn source_traffic(&self) -> Vec<(IpAddr, Int, Int)> {
+        let mut rows: Vec<(IpAddr, Int, Int)> = self
+            .source_traffic
+            .iter()
+            .map(|entry| {
+                (
+                    *entry.key(),
+                    entry.value().upload.load(Ordering::Relaxed),
+                    entry.value().download.load(Ordering::Relaxed),
+                )
+            })
+            .filter(|(_, up, down)| *up != 0 || *down != 0)
+            .collect();
+        rows.sort_by_key(|(ip, _, _)| *ip);
+        rows
+    }
+
     /// Per-chunk relay accounting: relaxed atomic adds (the connection, its
     /// proxy, the totals), no map lookup.
     /// Callers obtain the `ConnCounters` once at connection setup via
     /// [`Self::connection_counters`] (or `ConnectionGuard::counters`).
     pub fn record_upload(&self, counters: &ConnCounters, n: Int) {
         counters.upload.fetch_add(n, Ordering::Relaxed);
+        if let Some(source) = &counters.source {
+            source.upload.fetch_add(n, Ordering::Relaxed);
+        }
         self.record_packet_upload(counters.proxy.as_deref(), n);
     }
 
     /// See [`Self::record_upload`].
     pub fn record_download(&self, counters: &ConnCounters, n: Int) {
         counters.download.fetch_add(n, Ordering::Relaxed);
+        if let Some(source) = &counters.source {
+            source.download.fetch_add(n, Ordering::Relaxed);
+        }
         self.record_packet_download(counters.proxy.as_deref(), n);
     }
 
@@ -687,6 +742,7 @@ impl Statistics {
         let counters = ConnCounters::filed(
             None,
             proxy,
+            self.source_counters(metadata.src_ip),
             metadata,
             true,
             || Some(self.route(self.proxy_name(leaf), via())),
@@ -832,6 +888,7 @@ impl Statistics {
         let counters = ConnCounters::filed(
             notes,
             chains.first().and_then(|leaf| self.proxy_counters(leaf)),
+            self.source_counters(metadata.src_ip),
             &metadata,
             false,
             || Some(self.route(Arc::clone(chains.first()?), via())),
@@ -877,6 +934,7 @@ impl Statistics {
         let counters = ConnCounters::filed(
             None,
             None,
+            self.source_counters(metadata.src_ip),
             metadata,
             false,
             || route,
@@ -1220,6 +1278,7 @@ mod ledger_tests {
             notes: None,
             proxy: None,
             ledger: Some(tag),
+            source: None,
         })
     }
 

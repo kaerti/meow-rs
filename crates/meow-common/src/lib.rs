@@ -32,6 +32,8 @@ pub mod conn_notes;
 pub mod controller_file;
 pub mod dial;
 pub mod dns_mode;
+pub mod ebpf_config;
+pub mod ebpf_diag;
 pub mod error;
 pub mod fs_util;
 pub mod home_dir;
@@ -75,6 +77,12 @@ pub use conn::{
 };
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
 pub use dns_mode::DnsMode;
+pub use ebpf_config::{
+    EbpfDnsMode, EbpfListenerConfig, EbpfLocalConfig, EbpfMode, EbpfSharedConfig, FakeipIcmp,
+    LocalDataPlane, SharedDataPlane, EBPF_BYPASS_EXCLUDE_MAX_NORMALIZED,
+    EBPF_DEFAULT_STATE_CAPACITY, EBPF_DEFAULT_UDP_TIMEOUT_SECS, EBPF_MAC_ADDRESS_MAX,
+    EBPF_MIN_UDP_TIMEOUT_SECS, EBPF_SOURCE_CIDR_MAX,
+};
 pub use error::{
     local_resource_limit, per_packet_payload_budget_error, rebuild_io_error_preserving_type,
     MeowError, Result,

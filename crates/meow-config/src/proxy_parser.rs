@@ -11,7 +11,7 @@ use meow_proxy::ShadowsocksAdapter;
 use meow_proxy::TransportChain;
 use meow_proxy::{
     DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy, LoadBalanceGroup, RelayGroup,
-    SelectorGroup, Socks5Adapter, UrlTestGroup,
+    SelectorGroup, SmartGroup, SmartOptions, Socks5Adapter, UrlTestGroup,
 };
 #[cfg(feature = "trojan")]
 use meow_proxy::{TrojanAdapter, TrojanTransportMode};
